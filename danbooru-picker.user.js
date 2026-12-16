@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Danbooru LoRA素材ピッカー
 // @namespace    sharo-lora-picker
-// @version      0.3.0
-// @description  Danbooruを徘徊しながら素材候補をフォルダ別にワンクリックで拾い、一覧で却下して、JSONで書き出す
+// @version      0.4.0
+// @description  Danbooruを徘徊しながら素材候補をフォルダ別にワンクリックで拾い、一覧で重複・差分を間引いて却下し、JSONで書き出す
 // @match        https://danbooru.donmai.us/*
 // @updateURL    https://raw.githubusercontent.com/TerunaKisamami/userscripts/main/danbooru-picker.user.js
 // @downloadURL  https://raw.githubusercontent.com/TerunaKisamami/userscripts/main/danbooru-picker.user.js
@@ -110,6 +110,13 @@
       background: #333; color: #eee; font-size: 14px;
     }
     .slp-card button:hover { background: #8e2e2e; }
+    .slp-card.slp-group { border-color: var(--slp-gc, #e0a83c); }
+    .slp-card .slp-badge {
+      display: inline-block; margin-left: 6px; padding: 1px 7px;
+      border-radius: 999px; font-size: 11px; color: #111;
+      background: var(--slp-gc, #e0a83c); font-weight: bold;
+    }
+    .slp-card .slp-keep { color: #7ee2a8; font-weight: bold; margin-left: 6px; }
     .slp-card.slp-rejected { border-color: #8e2e2e; opacity: .45; }
     .slp-card.slp-rejected button:hover { background: #2e9e5b; }
   `;
@@ -295,6 +302,9 @@
         <span class="slp-tabs"></span>
         <span>残り <span class="slp-remain"></span> 件</span>
         <span style="color:#999">カードか「却下」をクリックで却下、もう一度で戻す</span>
+        <button type="button" class="slp-dedup">重複・差分を検出</button>
+        <button type="button" class="slp-thin" disabled>各グループ1枚残して間引く</button>
+        <span class="slp-dedup-status" style="color:#e0c98a"></span>
         <button type="button" class="slp-rename">フォルダ名変更</button>
         <button type="button" class="slp-delete">フォルダ削除</button>
         <button type="button" class="slp-close">閉じる（Esc）</button>
@@ -340,8 +350,16 @@
       render();
     });
 
+    // 重複・差分グループ（検出後に id -> {group, keep} を入れる）。フォルダ切替でリセット
+    let groupOf = null;
+    let groupList = [];
+
     const render = async () => {
       removed = {};
+      groupOf = null;
+      groupList = [];
+      overlay.querySelector(".slp-thin").disabled = true;
+      overlay.querySelector(".slp-dedup-status").textContent = "";
       tabsEl.innerHTML = "";
       for (const name of Object.keys(store.folders)) {
         const tab = document.createElement("button");
@@ -368,13 +386,17 @@
         refreshPanel();
       };
       const cards = {};
+      overlay._slpCards = cards;
+      overlay._slpIds = ids;
+      overlay._slpRemoved = () => removed;
+      overlay._slpSyncHead = syncHead;
       for (const id of ids) {
         const card = document.createElement("div");
         card.className = "slp-card";
         card.innerHTML = `
           <img loading="lazy" alt="" src="${picked[id].thumb || ""}">
           <div class="slp-meta">
-            <a href="/posts/${id}" target="_blank" rel="noopener">#${id}</a>
+            <a href="/posts/${id}" target="_blank" rel="noopener">#${id}</a><span class="slp-group-info"></span>
           </div>
           <button type="button">却下</button>`;
         const btn = card.querySelector("button");
@@ -404,6 +426,11 @@
             const entry = cur()[post.id] || removed[post.id];
             if (entry && post.preview_file_url) {
               entry.thumb = post.preview_file_url;
+              entry.md5 = post.md5 || entry.md5;
+              entry.parent_id = post.parent_id || null;
+              entry.image_width = post.image_width;
+              entry.image_height = post.image_height;
+              entry.file_size = post.file_size;
               const img = cards[post.id]?.querySelector("img");
               if (img) img.src = post.preview_file_url;
             }
@@ -412,6 +439,187 @@
         } catch { /* 補えなくても一覧自体は使える */ }
       }
     };
+
+    // ---- 重複・差分の検出と間引き ----
+    // 判定は3系統: 同一md5（完全な同一画像）/ 親子関係（Danbooru上の差分）/
+    // dHash距離<=6（見た目がほぼ同じ。harukix全88件で校正済み:
+    // 親子差分9/12組が距離3以下、無関係ペアの最小は9だった）
+    const GROUP_COLORS = ["#e0a83c", "#4cc3ff", "#ff7eb6", "#9be15d", "#c792ff",
+                          "#ff8a5c", "#5ce0c8", "#f5e663", "#7ea8ff", "#ff6b6b"];
+    const entryOf = (id) => cur()[id] || overlay._slpRemoved()[id];
+    const pixelsOf = (id) => {
+      const e = entryOf(id) || {};
+      return (e.image_width || 0) * (e.image_height || 0);
+    };
+
+    const fetchMeta = async (ids) => {
+      const need = ids.filter((id) => entryOf(id) && (!entryOf(id).md5 || !entryOf(id).preview));
+      for (let i = 0; i < need.length; i += 100) {
+        const chunk = need.slice(i, i + 100);
+        const res = await fetch(`/posts.json?tags=id:${chunk.join(",")}&limit=200`);
+        for (const post of await res.json()) {
+          const entry = entryOf(String(post.id));
+          if (!entry) continue;
+          entry.md5 = post.md5 || entry.md5;
+          entry.parent_id = post.parent_id || null;
+          entry.image_width = post.image_width;
+          entry.image_height = post.image_height;
+          entry.file_size = post.file_size;
+          if (!entry.thumb && post.preview_file_url) entry.thumb = post.preview_file_url;
+          entry.preview = post.preview_file_url || entry.preview;
+        }
+      }
+      // md5取得済みでもpreview URLが無い分はサムネイルで代用する
+      for (const id of ids) {
+        const e = entryOf(id);
+        if (e && !e.preview) e.preview = e.thumb;
+      }
+      save();
+    };
+
+    const dhash = (url) => new Promise((resolve) => {
+      if (!url) return resolve(null);
+      const img = new Image();
+      img.crossOrigin = "anonymous"; // cdn.donmai.us は ACAO:* なのでcanvasが汚れない
+      const timer = setTimeout(() => resolve(null), 20000);
+      img.onload = () => {
+        clearTimeout(timer);
+        try {
+          const c = document.createElement("canvas");
+          c.width = 9; c.height = 8;
+          const ctx = c.getContext("2d", { willReadFrequently: true });
+          ctx.drawImage(img, 0, 0, 9, 8);
+          const px = ctx.getImageData(0, 0, 9, 8).data;
+          const gray = [];
+          for (let i = 0; i < 72; i++) {
+            gray.push(0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2]);
+          }
+          let hi = 0, lo = 0, bit = 0;
+          for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++, bit++) {
+            if (gray[y * 9 + x] > gray[y * 9 + x + 1]) {
+              if (bit < 32) hi |= (1 << bit); else lo |= (1 << (bit - 32));
+            }
+          }
+          resolve([hi, lo]);
+        } catch { resolve(null); }
+      };
+      img.onerror = () => { clearTimeout(timer); resolve(null); };
+      img.src = url;
+    });
+    const popcount = (n) => { n = n >>> 0; let c = 0; while (n) { n &= n - 1; c++; } return c; };
+    const hashDist = (a, b) => popcount(a[0] ^ b[0]) + popcount(a[1] ^ b[1]);
+
+    overlay.querySelector(".slp-dedup").addEventListener("click", async () => {
+      const status = overlay.querySelector(".slp-dedup-status");
+      const thinBtn = overlay.querySelector(".slp-thin");
+      const ids = (overlay._slpIds || []).filter((id) => entryOf(id));
+      if (ids.length < 2) { status.textContent = "候補が2件未満"; return; }
+      status.textContent = "メタデータ取得中…";
+      try { await fetchMeta(ids); } catch { status.textContent = "API取得に失敗"; return; }
+      status.textContent = "画像を照合中…";
+      const hashes = {};
+      let hashFail = 0;
+      const queue = [...ids];
+      await Promise.all(Array.from({ length: 6 }, async () => {
+        while (queue.length) {
+          const id = queue.shift();
+          hashes[id] = await dhash(entryOf(id)?.preview);
+          if (!hashes[id]) hashFail++;
+        }
+      }));
+
+      // union-find で3系統の判定を束ねる
+      const parent = Object.fromEntries(ids.map((id) => [id, id]));
+      const find = (x) => (parent[x] === x ? x : (parent[x] = find(parent[x])));
+      const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[a] = b; };
+      const byMd5 = {};
+      for (const id of ids) {
+        const md5 = entryOf(id)?.md5;
+        if (md5) { if (byMd5[md5]) union(byMd5[md5], id); else byMd5[md5] = id; }
+        const pid = entryOf(id)?.parent_id;
+        if (pid && parent[String(pid)]) union(id, String(pid));
+      }
+      for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+        const a = hashes[ids[i]], b = hashes[ids[j]];
+        if (a && b && hashDist(a, b) <= 6) union(ids[i], ids[j]);
+      }
+      const buckets = {};
+      for (const id of ids) (buckets[find(id)] ||= []).push(id);
+      groupList = Object.values(buckets).filter((g) => g.length >= 2);
+      // 各グループの「残す候補」= 現在残っている中で解像度最大（同点はファイルサイズ→拾った順）
+      groupOf = {};
+      groupList.forEach((members, gi) => {
+        const alive = members.filter((id) => cur()[id]);
+        const pool = alive.length ? alive : members;
+        const keep = [...pool].sort((a, b) =>
+          pixelsOf(b) - pixelsOf(a) ||
+          (entryOf(b)?.file_size || 0) - (entryOf(a)?.file_size || 0) ||
+          (entryOf(a)?.picked_at || "").localeCompare(entryOf(b)?.picked_at || ""))[0];
+        for (const id of members) groupOf[id] = { group: gi, keep: id === keep };
+      });
+
+      // 表示: グループを前に寄せて隣り合わせにし、色とバッジを付ける
+      const cards = overlay._slpCards;
+      const ordered = [
+        ...groupList.flatMap((members) =>
+          [...members].sort((a, b) => pixelsOf(b) - pixelsOf(a))),
+        ...ids.filter((id) => !groupOf[id]),
+      ];
+      for (const id of ordered) if (cards[id]) grid.appendChild(cards[id]);
+      for (const id of ids) {
+        const card = cards[id];
+        if (!card) continue;
+        const info = card.querySelector(".slp-group-info");
+        const g = groupOf[id];
+        card.classList.toggle("slp-group", !!g);
+        if (g) {
+          card.style.setProperty("--slp-gc", GROUP_COLORS[g.group % GROUP_COLORS.length]);
+          info.innerHTML =
+            `<span class="slp-badge">差分${g.group + 1}・${groupList[g.group].length}枚</span>` +
+            (g.keep ? `<span class="slp-keep">残す候補</span>` : "");
+        } else {
+          card.style.removeProperty("--slp-gc");
+          info.innerHTML = "";
+        }
+      }
+      const thinCount = groupList.reduce((n, members) =>
+        n + members.filter((id) => cur()[id] && !groupOf[id].keep).length, 0);
+      thinBtn.disabled = thinCount === 0;
+      status.textContent = groupList.length
+        ? `グループ${groupList.length}件、間引き対象${thinCount}枚` +
+          (hashFail ? `（画像照合できなかった分${hashFail}件）` : "")
+        : "重複・差分は見つからなかった" + (hashFail ? `（照合失敗${hashFail}件）` : "");
+    });
+
+    overlay.querySelector(".slp-thin").addEventListener("click", () => {
+      if (!groupList.length) return;
+      const targets = groupList.flatMap((members) => {
+        // 残す候補が手動で却下されていたら、残っている中で解像度最大を残す
+        const alive = members.filter((id) => cur()[id]);
+        if (alive.length <= 1) return [];
+        const keep = alive.find((id) => groupOf[id].keep) ||
+          [...alive].sort((a, b) => pixelsOf(b) - pixelsOf(a))[0];
+        return alive.filter((id) => id !== keep);
+      });
+      if (!targets.length) return;
+      if (!confirm(`${targets.length}枚を却下して各グループ1枚だけ残す？（カードをクリックすれば戻せる）`)) return;
+      const removed = overlay._slpRemoved();
+      for (const id of targets) {
+        removed[id] = cur()[id];
+        delete cur()[id];
+        const card = overlay._slpCards[id];
+        if (card) {
+          card.classList.add("slp-rejected");
+          card.querySelector("button").textContent = "戻す";
+        }
+      }
+      save();
+      overlay.querySelector(".slp-thin").disabled = true;
+      overlay.querySelector(".slp-dedup-status").textContent =
+        `${targets.length}枚を間引いた（戻すならカードをクリック）`;
+      overlay._slpSyncHead();
+    });
+
     render();
   };
   panel.querySelector("#slp-list").addEventListener("click", openList);
