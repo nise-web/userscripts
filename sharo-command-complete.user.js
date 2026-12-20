@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         シャロコマンド補完
 // @namespace    sharo-command-complete
-// @version      0.1.0
+// @version      0.1.1
 // @description  muse.ai の入力欄でシャロコマンド [/command;] を Tab 補完する
 // @match        https://muse.ai/*
 // @updateURL    https://raw.githubusercontent.com/TerunaKisamami/userscripts/main/sharo-command-complete.user.js
@@ -86,7 +86,10 @@ const SharoComplete = (() => {
     const bracketStart = leading.length;
     const typedStart = bracketStart + 2;
     const typedEnd = typedStart + typed.length;
-    if (caret < typedStart || caret > typedEnd) return null;
+    const lastPlus = typed.lastIndexOf("+");
+    const lastSegmentStart = typedStart + (lastPlus >= 0 ? lastPlus + 1 : 0);
+    // カーソルが補完対象の末尾セグメント外にあるときは誤置換を防ぐため対象外にする
+    if (caret < lastSegmentStart || caret > typedEnd) return null;
     const parts = typed.split("+");
     if (parts.slice(0, -1).some((p) => p === "")) return null;
     if (parts.length > 1 && parts[0] === "") return null;
@@ -135,17 +138,24 @@ const SharoComplete = (() => {
   if (window.__sharoCommandCompleteInstalled) return api;
   window.__sharoCommandCompleteInstalled = true;
 
+  const BLOCK_TAGS = new Set([
+    "P", "DIV", "LI", "PRE", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "TR", "SECTION", "ARTICLE",
+  ]);
+
   const state = {
     open: false,
     editable: null,
     parse: null,
     candidates: [],
     selected: 0,
-    // Tab循環でプレビュー挿入中。Esc で originalText に戻す。Enter は送信に通す。
+    selectionMoved: false,
+    // Tab循環でプレビュー挿入中。Esc で originalText に戻す。Enter は完成形なら送信に通す。
     preview: null,
     suppressedFor: null,
     expectedText: null,
   };
+  let isReplacing = false;
+  let pendingRaf = 0;
 
   const style = document.createElement("style");
   style.textContent = `
@@ -177,20 +187,71 @@ const SharoComplete = (() => {
       padding: 5px 8px 2px; font-size: 11px; opacity: 0.55;
       border-top: 1px solid color-mix(in srgb, CanvasText 14%, transparent); margin-top: 4px;
     }`;
-  (document.body || document.documentElement).appendChild(style);
 
   const popup = document.createElement("div");
   popup.id = "sharo-command-complete";
   popup.setAttribute("role", "listbox");
-  (document.body || document.documentElement).appendChild(popup);
+  // スクロールバーや余白をクリックしても入力欄が focusout しないようにする
+  popup.addEventListener("mousedown", (e) => e.preventDefault());
 
-  function getEditable(el) {
+  function ensureMounted() {
+    if (!style.isConnected) {
+      const styleHost = document.head || document.documentElement;
+      if (styleHost) styleHost.appendChild(style);
+    }
+    if (!popup.isConnected) {
+      const popupHost = document.body || document.documentElement;
+      if (popupHost) popupHost.appendChild(popup);
+    }
+  }
+  ensureMounted();
+
+  function getEditable(target) {
+    let el = target;
+    if (el && el.nodeType === 3) el = el.parentElement;
     if (!el || el.nodeType !== 1) return null;
-    if (el.tagName === "TEXTAREA") return el;
-    if (el.tagName === "INPUT" && /^(text|search|)$/.test(el.type || "")) return el;
-    return el.closest ? el.closest('[contenteditable="true"],[contenteditable=""]') : null;
+    if (el.tagName === "TEXTAREA") return el.readOnly || el.disabled ? null : el;
+    if (el.tagName === "INPUT" && /^(text|search|)$/.test(el.type || "")) {
+      return el.readOnly || el.disabled ? null : el;
+    }
+    if (!el.isContentEditable) return null;
+    return el.closest
+      ? el.closest('[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]')
+      : null;
   }
   const isTextField = (el) => el.tagName === "TEXTAREA" || el.tagName === "INPUT";
+
+  // contenteditable 内で <br> や複数ブロック要素（<p>/<div>等）をまたいで
+  // 非空白テキストが分かれている場合、textContent が連結して誤爆するのを防ぐ
+  function hasMultiLineContent(root) {
+    let seenText = false;
+    let sawBreakAfterText = false;
+    let multiLine = false;
+    const visit = (node) => {
+      if (multiLine) return;
+      if (node.nodeType === 3) {
+        if (/\S/.test(node.nodeValue || "")) {
+          if (sawBreakAfterText) { multiLine = true; return; }
+          seenText = true;
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (node.tagName === "BR") {
+        if (seenText) sawBreakAfterText = true;
+        return;
+      }
+      const isBlock = node !== root && BLOCK_TAGS.has(node.tagName);
+      if (isBlock && seenText) sawBreakAfterText = true;
+      for (let c = node.firstChild; c; c = c.nextSibling) {
+        visit(c);
+        if (multiLine) return;
+      }
+      if (isBlock && seenText) sawBreakAfterText = true;
+    };
+    visit(root);
+    return multiLine;
+  }
 
   function readComposer(el) {
     if (isTextField(el)) {
@@ -198,11 +259,18 @@ const SharoComplete = (() => {
       return { text: el.value, caret: el.selectionStart };
     }
     const sel = window.getSelection();
-    if (!sel || !sel.isCollapsed || !el.contains(sel.anchorNode)) return null;
-    const pre = document.createRange();
-    pre.selectNodeContents(el);
-    pre.setEnd(sel.anchorNode, sel.anchorOffset);
-    return { text: el.textContent, caret: pre.toString().length };
+    if (!sel || !sel.isCollapsed || !sel.anchorNode || !el.contains(sel.anchorNode)) return null;
+    const anchorEl = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement;
+    if (anchorEl && anchorEl.closest && anchorEl.closest("code, pre")) return null;
+    if (hasMultiLineContent(el)) return null;
+    try {
+      const pre = document.createRange();
+      pre.selectNodeContents(el);
+      pre.setEnd(sel.anchorNode, sel.anchorOffset);
+      return { text: el.textContent || "", caret: pre.toString().length };
+    } catch {
+      return null;
+    }
   }
 
   function rangeByOffsets(root, start, end) {
@@ -233,9 +301,19 @@ const SharoComplete = (() => {
     }
     const sel = window.getSelection();
     if (!sel) return;
-    const range = rangeByOffsets(el, offset, offset);
-    sel.removeAllRanges();
-    sel.addRange(range);
+    try {
+      const range = rangeByOffsets(el, offset, offset);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch { /* noop */ }
+  }
+
+  function dispatchSyntheticInput(el, text) {
+    try {
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+    } catch {
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
   }
 
   // [start, end) を text に置換し、カーソルを caretOffset に置く。
@@ -243,30 +321,46 @@ const SharoComplete = (() => {
   function replaceRange(el, start, end, text, caretOffset) {
     const before = readComposer(el);
     state.expectedText = before ? before.text.slice(0, start) + text + before.text.slice(end) : null;
-    el.focus();
-    let ok = false;
-    if (isTextField(el)) {
-      try { el.setSelectionRange(start, end); } catch { /* noop */ }
-      ok = document.execCommand("insertText", false, text);
-      if (!ok) {
-        el.setRangeText(text, start, end, "end");
-        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+    isReplacing = true;
+    try {
+      el.focus();
+      let ok = false;
+      if (isTextField(el)) {
+        try { el.setSelectionRange(start, end); } catch { /* noop */ }
+        try { ok = document.execCommand("insertText", false, text); } catch { ok = false; }
+        if (!ok) {
+          const nextValue = el.value.slice(0, start) + text + el.value.slice(end);
+          const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")?.set;
+          if (setter) setter.call(el, nextValue);
+          else el.setRangeText(text, start, end, "end");
+          dispatchSyntheticInput(el, text);
+        }
+      } else {
+        const sel = window.getSelection();
+        if (sel) {
+          try {
+            sel.removeAllRanges();
+            sel.addRange(rangeByOffsets(el, start, end));
+            ok = document.execCommand("insertText", false, text);
+          } catch { ok = false; }
+        }
+        if (!ok) {
+          try {
+            const range = rangeByOffsets(el, start, end);
+            range.deleteContents();
+            range.insertNode(document.createTextNode(text));
+            dispatchSyntheticInput(el, text);
+          } catch { /* noop */ }
+        }
       }
-    } else {
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(rangeByOffsets(el, start, end));
-      ok = document.execCommand("insertText", false, text);
-      if (!ok) {
-        const range = rangeByOffsets(el, start, end);
-        range.deleteContents();
-        range.insertNode(document.createTextNode(text));
-        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-      }
+      setCaret(el, caretOffset);
+    } finally {
+      isReplacing = false;
     }
-    setCaret(el, caretOffset);
+    if (pendingRaf) cancelAnimationFrame(pendingRaf);
     // フレームワークの再描画でカーソルが末尾へ飛ぶ場合に備えてもう一度置く
-    requestAnimationFrame(() => {
+    pendingRaf = requestAnimationFrame(() => {
+      pendingRaf = 0;
       const now = readComposer(el);
       if (now && state.expectedText !== null && now.text === state.expectedText && document.activeElement === el) {
         setCaret(el, caretOffset);
@@ -276,28 +370,52 @@ const SharoComplete = (() => {
 
   function hidePopup() {
     state.open = false;
+    state.selectionMoved = false;
     popup.style.display = "none";
   }
 
   function positionPopup(el) {
+    ensureMounted();
     const rect = el.getBoundingClientRect();
-    popup.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - 300)) + "px";
-    if (rect.top > 350) {
+    if (rect.width === 0 && rect.height === 0) {
+      hidePopup();
+      return;
+    }
+    const maxLeft = Math.max(8, window.innerWidth - 300);
+    popup.style.left = Math.max(8, Math.min(rect.left, maxLeft)) + "px";
+    const spaceAbove = rect.top;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    if (spaceAbove >= 260 || spaceAbove > spaceBelow) {
       popup.style.top = "auto";
       popup.style.bottom = window.innerHeight - rect.top + 8 + "px";
+      popup.style.maxHeight = Math.max(120, Math.min(330, spaceAbove - 16)) + "px";
     } else {
       popup.style.bottom = "auto";
       popup.style.top = rect.bottom + 8 + "px";
+      popup.style.maxHeight = Math.max(120, Math.min(330, spaceBelow - 16)) + "px";
     }
   }
 
-  function highlightSelected() {
-    [...popup.children].forEach((child, i) => {
-      if (child.classList.contains("scc-item")) child.dataset.selected = i === state.selected ? "true" : "false";
-    });
+  function highlightSelected(scroll = false) {
+    let idx = 0;
+    for (const child of popup.children) {
+      if (!child.classList.contains("scc-item")) continue;
+      const on = idx === state.selected;
+      child.dataset.selected = on ? "true" : "false";
+      if (on && scroll) child.scrollIntoView({ block: "nearest" });
+      idx++;
+    }
+  }
+
+  function moveSelection(direction) {
+    if (!state.candidates.length) return;
+    state.selected = (state.selected + direction + state.candidates.length) % state.candidates.length;
+    state.selectionMoved = true;
+    highlightSelected(true);
   }
 
   function renderPopup() {
+    ensureMounted();
     popup.textContent = "";
     state.candidates.forEach((name, i) => {
       const cmd = BY_NAME.get(name);
@@ -318,7 +436,6 @@ const SharoComplete = (() => {
         g.textContent = cmd.group;
         item.appendChild(g);
       }
-      item.addEventListener("mousedown", (e) => e.preventDefault());
       item.addEventListener("mouseenter", () => { state.selected = i; highlightSelected(); });
       item.addEventListener("click", () => completeWith(name));
       popup.appendChild(item);
@@ -326,7 +443,9 @@ const SharoComplete = (() => {
     const hint = document.createElement("div");
     hint.className = "scc-hint";
     hint.textContent = state.preview
-      ? "Tab 次候補 / Shift+Tab 前候補 / Enter 送信 / Esc 戻す"
+      ? (state.preview.reopen
+          ? "Tab 次候補 / Shift+Tab 前候補 / Enter 続き候補 / Esc 戻す"
+          : "Tab 次候補 / Shift+Tab 前候補 / Enter 送信 / Esc 戻す")
       : "Tab 補完 / ↑↓ 選択 / Enter 確定 / Esc 閉じる";
     popup.appendChild(hint);
     popup.style.display = "block";
@@ -336,9 +455,12 @@ const SharoComplete = (() => {
 
   // 現在の入力状態から候補ポップアップを更新する
   function update(el) {
+    if (isReplacing) return;
     const comp = readComposer(el);
     if (!comp) { hidePopup(); return; }
-    if (state.preview && comp.text !== state.preview.fullText && comp.text !== state.expectedText) state.preview = null;
+    if (state.preview && (state.editable !== el || (comp.text !== state.preview.fullText && comp.text !== state.expectedText))) {
+      state.preview = null;
+    }
     if (state.suppressedFor !== null && comp.text !== state.suppressedFor) state.suppressedFor = null;
     const parse = parseComposer(comp.text, comp.caret);
     if (!parse || parse.exact || !parse.candidates.length || comp.text === state.suppressedFor) {
@@ -349,7 +471,10 @@ const SharoComplete = (() => {
     state.editable = el;
     state.parse = parse;
     state.candidates = parse.candidates;
-    if (!state.preview) state.selected = 0;
+    if (!state.preview) {
+      state.selected = 0;
+      state.selectionMoved = false;
+    }
     state.open = true;
     positionPopup(el);
     renderPopup();
@@ -364,17 +489,19 @@ const SharoComplete = (() => {
     if (!comp) return;
     const built = buildCompletion(parse, name);
     const originalText = comp.text.slice(parse.bracketStart, parse.replaceEnd);
+    const originalCaret = comp.caret;
     replaceRange(el, parse.bracketStart, parse.replaceEnd, built.text, parse.bracketStart + built.cursor);
     if (built.reopen) {
       state.preview = null;
       update(el); // [/keep+ の続き候補を出す
     } else {
-      // Enter でそのまま送信できるようプレビュー扱いにし、Esc で元に戻せるようにする
       state.preview = {
         fullText: parse.leading + built.text + comp.text.slice(parse.replaceEnd),
         originalText,
+        originalCaret,
         replaceStart: parse.bracketStart,
         insertedText: built.text,
+        reopen: false,
         candidates: [name],
         index: 0,
         parse,
@@ -385,7 +512,7 @@ const SharoComplete = (() => {
     }
   }
 
-  // Tab / ↑↓ での候補循環プレビュー
+  // Tab / Shift+Tab（およびプレビュー中の ↑↓）での候補循環プレビュー
   function cycle(direction, fromArrow = false) {
     const el = state.editable;
     if (!el) return;
@@ -397,6 +524,7 @@ const SharoComplete = (() => {
       const trailing = comp ? comp.text.slice(p.replaceStart + p.insertedText.length) : "";
       replaceRange(el, p.replaceStart, p.replaceStart + p.insertedText.length, built.text, p.replaceStart + built.cursor);
       p.insertedText = built.text;
+      p.reopen = built.reopen;
       p.fullText = p.parse.leading + built.text + trailing;
       state.selected = p.index;
       state.candidates = p.candidates;
@@ -409,33 +537,38 @@ const SharoComplete = (() => {
     if (!parse || !parse.candidates.length) return;
     if (parse.candidates.length === 1) { completeWith(parse.candidates[0]); return; }
     const common = commonPrefix(parse.candidates);
-    if (!fromArrow && direction > 0 && common.length > parse.segment.length) {
+    if (!fromArrow && !state.selectionMoved && direction > 0 && common.length > parse.segment.length) {
       // 共通接頭辞までまず伸ばす（[/s -> [/sh のような場合）
       const parts = [...parse.parts.slice(0, -1), common];
-      const text = "[/" + parts.join("+");
-      replaceRange(el, parse.bracketStart, parse.replaceEnd, text, parse.bracketStart + text.length);
+      const head = "[/" + parts.join("+");
+      const suffix = parse.hasSuffix ? ";]" : "";
+      replaceRange(el, parse.bracketStart, parse.replaceEnd, head + suffix, parse.bracketStart + head.length);
       state.preview = null;
       update(el);
       return;
     }
     const comp = readComposer(el);
     if (!comp) return;
-    const index = fromArrow
-      ? (state.selected + direction + parse.candidates.length) % parse.candidates.length
+    const index = state.selectionMoved
+      ? state.selected
       : direction > 0 ? 0 : parse.candidates.length - 1;
     const built = buildCompletion(parse, parse.candidates[index]);
     const originalText = comp.text.slice(parse.bracketStart, parse.replaceEnd);
+    const originalCaret = comp.caret;
     replaceRange(el, parse.bracketStart, parse.replaceEnd, built.text, parse.bracketStart + built.cursor);
     state.preview = {
       fullText: parse.leading + built.text + comp.text.slice(parse.replaceEnd),
       originalText,
+      originalCaret,
       replaceStart: parse.bracketStart,
       insertedText: built.text,
+      reopen: built.reopen,
       candidates: parse.candidates,
       index,
       parse,
     };
     state.selected = index;
+    state.selectionMoved = false;
     state.candidates = parse.candidates;
     state.open = true;
     positionPopup(el);
@@ -446,8 +579,10 @@ const SharoComplete = (() => {
     const el = state.editable;
     const p = state.preview;
     if (!el || !p) return;
-    replaceRange(el, p.replaceStart, p.replaceStart + p.insertedText.length,
-      p.originalText, p.replaceStart + p.originalText.length);
+    const caret = typeof p.originalCaret === "number"
+      ? p.originalCaret
+      : p.replaceStart + p.originalText.length;
+    replaceRange(el, p.replaceStart, p.replaceStart + p.insertedText.length, p.originalText, caret);
     state.preview = null;
     update(el);
   }
@@ -472,7 +607,8 @@ const SharoComplete = (() => {
     }
 
     const parse = parseComposer(comp.text, comp.caret);
-    const previewActive = state.preview && comp.text === state.preview.fullText;
+    const previewActive = state.editable === el && state.preview && comp.text === state.preview.fullText;
+    if (!previewActive && comp.text === state.suppressedFor) return;
     if (!previewActive && (!parse || parse.exact || !parse.candidates.length)) return;
     state.editable = el;
     if (!previewActive) { state.parse = parse; state.candidates = parse.candidates; }
@@ -486,9 +622,20 @@ const SharoComplete = (() => {
       if (!state.open) return;
       e.preventDefault();
       e.stopPropagation();
-      cycle(e.key === "ArrowDown" ? 1 : -1, true);
+      const dir = e.key === "ArrowDown" ? 1 : -1;
+      if (previewActive) cycle(dir, true);
+      else moveSelection(dir);
     } else if (e.key === "Enter") {
-      if (previewActive) return; // 補完済み。送信に通す
+      if (previewActive) {
+        if (state.preview.reopen) {
+          // [/keep+ のような未完成プレビューは送信させず、続き候補を開く
+          e.preventDefault();
+          e.stopPropagation();
+          state.preview = null;
+          update(el);
+        }
+        return; // 完成形は送信に通す
+      }
       if (!state.open) return;
       e.preventDefault();
       e.stopPropagation();
@@ -515,7 +662,11 @@ const SharoComplete = (() => {
     const el = getEditable(e.target);
     if (el) update(el);
   });
-  document.addEventListener("focusout", () => hidePopup());
+  document.addEventListener("focusout", (e) => {
+    if (e.relatedTarget && popup.contains(e.relatedTarget)) return;
+    state.preview = null;
+    hidePopup();
+  });
   document.addEventListener("scroll", () => { if (state.open && state.editable) positionPopup(state.editable); }, true);
   window.addEventListener("resize", () => { if (state.open && state.editable) positionPopup(state.editable); });
 
