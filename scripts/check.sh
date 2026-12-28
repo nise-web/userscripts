@@ -15,7 +15,7 @@ node danbooru-picker/test_picker.cjs
 node sharo-command-complete/test/logic.test.cjs
 node sharo-command-complete/test/dom.test.cjs
 
-for f in danbooru-picker/make_classifier.py danbooru-picker/build_dataset.py; do
+for f in danbooru-picker/make_classifier.py danbooru-picker/build_dataset.py khinsider-bulk/khinsider_bulk.py; do
   python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$f"
 done
 

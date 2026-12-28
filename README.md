@@ -19,6 +19,7 @@ danbooru-picker.user.js         配布物（直下固定。@updateURL 維持の�
 sharo-command-complete.user.js  配布物（直下固定。同上。build.mjs の生成物）
 khinsider-bulk.user.js          配布物（直下固定。同上）
 danbooru-picker/                後段Python（分類・データセット化）とテスト
+khinsider-bulk/                 KHInsider一括DLのCLI版（Python）とREADME
 sharo-command-complete/         src/core.js（正本）・build.mjs・テスト・デモ・Chrome拡張版
 scripts/check.sh                ビルド＋全テスト＋構文確認を一発で回す
 local/                          個人データ・レビュー記録（公開対象外、.gitignore）
