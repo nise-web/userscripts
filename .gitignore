@@ -1,0 +1,6 @@
+# 個人データ・レビュー記録・生成バイナリは公開しない
+local/
+*.zip
+sharo-command-complete/extension/icon128.png
+__pycache__/
+*.pyc

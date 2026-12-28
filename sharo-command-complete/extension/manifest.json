@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "シャロコマンド補完",
+  "version": "0.1.2",
+  "description": "muse.ai の入力欄でシャロコマンド [/command;] を Tab 補完する",
+  "host_permissions": [
+    "https://muse.ai/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://muse.ai/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "128": "icon128.png"
+  }
+}

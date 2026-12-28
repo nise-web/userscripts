@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Danbooru LoRA素材ピッカー
 // @namespace    sharo-lora-picker
-// @version      0.4.1
+// @version      0.4.2
 // @description  Danbooruを徘徊しながら素材候補をフォルダ別にワンクリックで拾い、一覧で重複・差分を間引いて却下し、JSONで書き出す
 // @match        https://danbooru.donmai.us/*
-// @updateURL    https://raw.githubusercontent.com/TerunaKisamami/userscripts/main/danbooru-picker.user.js
-// @downloadURL  https://raw.githubusercontent.com/TerunaKisamami/userscripts/main/danbooru-picker.user.js
+// @updateURL    https://raw.githubusercontent.com/nise-web/userscripts/main/danbooru-picker.user.js
+// @downloadURL  https://raw.githubusercontent.com/nise-web/userscripts/main/danbooru-picker.user.js
 // @grant        none
 // @noframes
 // @run-at       document-idle

@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         シャロコマンド補完
 // @namespace    sharo-command-complete
-// @version      0.1.1
+// @version      0.1.2
 // @description  muse.ai の入力欄でシャロコマンド [/command;] を Tab 補完する
 // @match        https://muse.ai/*
-// @updateURL    https://raw.githubusercontent.com/TerunaKisamami/userscripts/main/sharo-command-complete.user.js
-// @downloadURL  https://raw.githubusercontent.com/TerunaKisamami/userscripts/main/sharo-command-complete.user.js
+// @updateURL    https://raw.githubusercontent.com/nise-web/userscripts/main/sharo-command-complete.user.js
+// @downloadURL  https://raw.githubusercontent.com/nise-web/userscripts/main/sharo-command-complete.user.js
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
